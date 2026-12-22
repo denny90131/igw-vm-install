@@ -19,6 +19,7 @@ PACKAGE_SHA256="c0bfffab0deb664940b1fb3dc840881a7fa74a0ef9333078824df3f66a66f6af
 SUPPORT_USER="isupport"
 PACKAGE_DIR="/home/isupport/iGW-VM"
 PLATFORM_CONFIG="/data/PRIVATE/platform.config"
+SSHD_CONFIG="/etc/ssh/sshd_config"
 
 TMP_DIR=""
 
@@ -40,8 +41,6 @@ check_environment() {
     [ "$(uname -m)" = "x86_64" ] || die "只支援 x86_64，這台主機是 $(uname -m)。"
     command -v apt-get >/dev/null || die "只支援 Debian/Ubuntu 系列（找不到 apt-get）。"
     [ -d /run/systemd/system ] || die "這台主機不是以 systemd 開機。"
-    [ -f /etc/ssh/sshd_config ] && [ -x /etc/init.d/ssh ] ||
-        die "找不到 SSH 伺服器，請先執行：apt-get install openssh-server"
 
     # 重複安裝會覆蓋 /data 內的現場設定，並重複寫入 sshd_config
     local path
@@ -63,8 +62,8 @@ confirm_install() {
     cat <<EOF
 
 安裝前請注意：
-  * 安裝後 $SUPPORT_USER 只能使用 SFTP，無法再以 SSH 登入 shell。
-  * 請先確認您能以其他帳號（例如 root）登入這台主機。
+  * 會開放 root 以 SSH 登入（PermitRootLogin yes），請使用高強度密碼。
+  * 安裝後 $SUPPORT_USER 只能使用 SFTP，無法再以 SSH 登入 shell，請改用 root 登入。
 EOF
     local reply
     read -r -p "確定要安裝 iGW-VM $PACKAGE_VERSION 嗎？[y/N] " reply
@@ -76,6 +75,10 @@ install_dependencies() {
     # 原廠安裝程式執行 apt-get install 時沒有加上 -y，因此先裝好
     apt-get update
     DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl openssl dtach dos2unix
+    # 已安裝 SSH 伺服器時不更動版本
+    if [ ! -f "$SSHD_CONFIG" ] || [ ! -x /etc/init.d/ssh ]; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server
+    fi
 }
 
 # 以標準輸入傳遞 token，避免出現在 ps 的指令列中
@@ -119,6 +122,16 @@ download_package() {
     [ -f "$TMP_DIR/iGW-VM/install/installer_x86_64.sh" ] || die "安裝包內容不正確。"
 }
 
+set_password() {
+    local attempt
+    for attempt in 1 2 3; do
+        if passwd "$1"; then
+            return
+        fi
+    done
+    warn "尚未設定 $1 的密碼，稍後請執行：passwd $1"
+}
+
 prepare_support_user() {
     if id "$SUPPORT_USER" >/dev/null 2>&1; then
         mkdir -p "/home/$SUPPORT_USER"
@@ -127,13 +140,32 @@ prepare_support_user() {
 
     info "建立 $SUPPORT_USER 帳號，請設定密碼"
     useradd -m -s /bin/bash "$SUPPORT_USER"
-    local attempt
-    for attempt in 1 2 3; do
-        if passwd "$SUPPORT_USER"; then
-            return
-        fi
-    done
-    warn "尚未設定 $SUPPORT_USER 的密碼，稍後請執行：passwd $SUPPORT_USER"
+    set_password "$SUPPORT_USER"
+}
+
+enable_root_ssh() {
+    info "開放 root 以 SSH 登入"
+
+    # Ubuntu 預設沒有 root 密碼，未設定就無法以密碼登入
+    if [ "$(passwd -S root | awk '{print $2}')" != "P" ]; then
+        echo "root 尚未設定密碼，請設定："
+        set_password root
+    fi
+
+    local backup
+    backup="$SSHD_CONFIG.igw-$(date +%Y%m%d%H%M%S)"
+    cp -p "$SSHD_CONFIG" "$backup"
+
+    # sshd 採用最先出現的設定，因此寫在第一行，優先於 Include 的檔案
+    sed -i '1i PermitRootLogin yes' "$SSHD_CONFIG"
+
+    mkdir -p /run/sshd
+    if ! /usr/sbin/sshd -T -C user=root,host=localhost,addr=127.0.0.1 | grep -qix 'permitrootlogin yes'; then
+        cp -p "$backup" "$SSHD_CONFIG"
+        die "PermitRootLogin 設定沒有生效，已還原 $SSHD_CONFIG。"
+    fi
+    systemctl restart ssh
+    echo "設定已生效，原設定備份於 $backup"
 }
 
 run_vendor_installer() {
@@ -199,6 +231,7 @@ main() {
     install_dependencies
     download_package
     prepare_support_user
+    enable_root_ssh
     run_vendor_installer
     verify_interface
     verify_service
