@@ -160,7 +160,10 @@ enable_root_ssh() {
     sed -i '1i PermitRootLogin yes' "$SSHD_CONFIG"
 
     mkdir -p /run/sshd
-    if ! /usr/sbin/sshd -T -C user=root,host=localhost,addr=127.0.0.1 | grep -qix 'permitrootlogin yes'; then
+    # 先存成變數再比對：直接接 grep -q 會讓 sshd 寫入中斷，被 pipefail 誤判為失敗
+    local effective
+    effective="$(/usr/sbin/sshd -T -C user=root,host=localhost,addr=127.0.0.1)" || effective=""
+    if ! grep -qix 'permitrootlogin yes' <<<"$effective"; then
         cp -p "$backup" "$SSHD_CONFIG"
         die "PermitRootLogin 設定沒有生效，已還原 $SSHD_CONFIG。"
     fi
